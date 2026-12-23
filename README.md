@@ -70,3 +70,8 @@ and validate message delivery before enabling the service. The integration layer
 AI assistant on a relevant event is intentionally separate: it needs an authorized connector
 or event transport. Do not send the contents of private groups to email, Slack, or a third-party
 service without explicit approval.
+
+## License
+
+Original Orange Bot code is licensed under the [MIT License](LICENSE). The ChatRoom.v3 wire
+contract derived from CHK retains its [BSD-3-Clause license and notice](licenses/CHK-BSD-3-Clause.txt).
