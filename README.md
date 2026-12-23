@@ -7,8 +7,9 @@ drives the AIR catalog and signed contract streams directly using published AIR 
 ## Status
 
 Prototype. Native Fedora build, synthetic contract/deduplication tests, encrypted identity import,
-and live AIR catalog synchronization have been verified. Real group message delivery and reconnect
-behavior across group membership changes still require an invited bot and integration testing.
+live AIR catalog synchronization, and end-to-end delivery of a new group text message have been
+verified. The client ran as a non-privileged systemd user service on Fedora. Reconnect and
+membership-revision tests, plus an event bridge to AI assistants, remain outstanding.
 
 ## Build
 
