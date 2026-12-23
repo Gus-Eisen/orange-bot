@@ -1,0 +1,5 @@
+/target/
+/state/
+*.secret
+*.encrypted
+.env

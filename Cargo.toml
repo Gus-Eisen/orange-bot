@@ -1,0 +1,15 @@
+[package]
+name = "orange-bot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "A headless, read-only Orange development-chat client."
+publish = false
+
+[dependencies]
+air = "=4.0.1"
+air_server = "=2.0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+hex = "0.4"
