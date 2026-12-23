@@ -1,8 +1,8 @@
 use air::{Air, Contract, DefaultResolver, Id, Instance, Name, Output, Request, RequestType, Resolver, Response, Secret};
 use air_server::Client;
 use serde::{Deserialize, Serialize};
-use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write,
-    os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, fs, io,
+    os::unix::fs::{DirBuilderExt,PermissionsExt}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::{sync::mpsc,task::JoinSet};
 use crate::{identity::{self, Result}, wire::{ChatRoom, MessageContent}};
 
@@ -39,6 +39,24 @@ fn priority(text: &str) -> bool {
     ["@bot","@dot","gus' dot","bug","crash","blocker","urgent","decision","please review","help needed"]
         .iter().any(|pattern|t.contains(pattern))
 }
+fn queue_dir(dir: &Path) -> Result<PathBuf> {
+    let q=dir.join("queue");
+    if !q.exists() {fs::DirBuilder::new().mode(0o700).create(&q)?;}
+    let info=fs::symlink_metadata(&q)?;
+    if !info.is_dir() || info.file_type().is_symlink() || info.permissions().mode()&0o077!=0 {
+        return Err("insecure queue directory".into());
+    }
+    Ok(q)
+}
+fn enqueue(dir:&Path,notice:&Notice)->Result<()> {
+    let dir=queue_dir(dir)?;
+    let name=format!("{}.json",notice.id);
+    // The producer owns a single watcher for the room. A completed record is
+    // published atomically; unexpected process exits never expose half JSON.
+    if dir.join(&name).exists() {return Ok(());}
+    identity::atomic_write(&dir,&name,&serde_json::to_vec(notice)?)?;
+    Ok(())
+}
 struct Delivery {dir: PathBuf, cursor: Cursor, backfill: usize}
 impl Delivery {
     fn new(dir: &Path, root: String, backfill: usize) -> Result<Self> {
@@ -63,11 +81,7 @@ impl Delivery {
                 let text:String=t.chars().take(8192).collect();
                 let notice=Notice {room:root.into(),id:id.clone(),author:m.author.to_string(),
                     timestamp_ns:m.timestamp,priority:priority(&text),text};
-                let mut q=OpenOptions::new().create(true).append(true).mode(0o600)
-                    .open(self.dir.join("queue.jsonl"))?;
-                serde_json::to_writer(&mut q,&notice)?;
-                q.write_all(b"\n")?;
-                q.sync_all()?;
+                enqueue(&self.dir,&notice)?;
             }
             self.cursor.seen.insert(id);
             changed=true;
@@ -163,33 +177,50 @@ pub async fn watch(secret:&Secret,dir:&Path,root:String,initial_backfill:usize)-
         }
     }
 }
-pub fn pending(dir:&Path,limit:usize)->Result<()> {
-    let path=dir.join("queue.jsonl");
-    if !path.exists() {println!("[]"); return Ok(());}
-    let ack_path=dir.join("ack.json");
-    let ack:HashSet<String>=if ack_path.exists(){serde_json::from_slice(&identity::read_private(&ack_path)?)?}else{HashSet::new()};
-    let content=String::from_utf8(identity::read_private(&path)?)?;
-    let mut seen=HashSet::new();
-    let mut pending=Vec::<Notice>::new();
-    for line in content.lines() {
-        let Ok(n)=serde_json::from_str::<Notice>(line) else {continue};
-        if !ack.contains(&n.id) && seen.insert(n.id.clone()) {pending.push(n);}
-        if pending.len()>=limit.clamp(1,100) {break;}
+fn queued(dir:&Path)->Result<Vec<Notice>> {
+    let mut notices=Vec::new();
+    for entry in fs::read_dir(queue_dir(dir)?)? {
+        let entry=entry?;
+        let Some(name)=entry.file_name().to_str().map(str::to_owned) else {continue};
+        let Some(id)=name.strip_suffix(".json") else {continue};
+        if id.len()!=64 || hex::decode(id).is_err(){continue;}
+        let bytes=match identity::read_private(&entry.path()) {
+            Ok(v)=>v,
+            Err(err) if err.downcast_ref::<io::Error>().is_some_and(|e|e.kind()==io::ErrorKind::NotFound)=>continue,
+            Err(err)=>return Err(err),
+        };
+        let notice:Notice=serde_json::from_slice(&bytes)?;
+        if notice.id!=id {return Err("queue record ID does not match filename".into());}
+        notices.push(notice);
     }
-    println!("{}",serde_json::to_string(&pending)?);
+    notices.sort_by_key(|n|(n.timestamp_ns,n.id.clone()));
+    Ok(notices)
+}
+pub fn pending(dir:&Path,limit:usize)->Result<()> {
+    let entries=queued(dir)?;
+    println!("{}",serde_json::to_string(&entries.into_iter().take(limit.clamp(1,100)).collect::<Vec<_>>())?);
+    Ok(())
+}
+pub fn pending_count(dir:&Path)->Result<()> {
+    let entries=queued(dir)?;
+    println!("{}",serde_json::json!({"pending":entries.len(),"priority":entries.iter().filter(|n|n.priority).count()}));
     Ok(())
 }
 pub fn acknowledge(dir:&Path,ids:&[String])->Result<()> {
     if ids.iter().any(|id|id.len()!=64||hex::decode(id).is_err()){return Err("invalid message id".into());}
-    let p=dir.join("ack.json");
-    let mut ack:HashSet<String>=if p.exists(){serde_json::from_slice(&identity::read_private(&p)?)?}else{HashSet::new()};
-    ack.extend(ids.iter().cloned());
-    identity::atomic_write(dir,"ack.json",&serde_json::to_vec(&ack)?)?;
+    let q=queue_dir(dir)?;
+    for id in ids {
+        match fs::remove_file(q.join(format!("{id}.json"))) {
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+    }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
-    use std::fs;
+
     use super::*;
     use air::Metadata;
     use crate::wire::{ChatRoomAction,GroupDetails};
@@ -205,9 +236,13 @@ mod tests {
         room.apply(ChatRoomAction::Send(Id::random(),MessageContent::Text("own text".into())),Metadata{signer:me,timestamp:3,confirmed:true});
         let mut d=Delivery::new(&dir,root.clone(),10).unwrap();
         d.settle(me,&root,&room).unwrap(); d.settle(me,&root,&room).unwrap();
-        let q=fs::read_to_string(dir.join("queue.jsonl")).unwrap();
-        assert_eq!(q.lines().count(),1);
-        assert!(q.contains("synthetic") && q.contains(&id_string(msg)) && !q.contains("own text"));
+        let q=queued(&dir).unwrap();
+        assert_eq!(q.len(),1);
+        assert_eq!(q[0].id,id_string(msg));
+        assert!(q[0].text.contains("synthetic") && q[0].priority);
+        acknowledge(&dir,&[id_string(msg)]).unwrap();
+        d.settle(me,&root,&room).unwrap();
+        assert!(queued(&dir).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }

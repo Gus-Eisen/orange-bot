@@ -14,8 +14,9 @@ async fn main()->Result<()> {
         Some("status")=>{println!("{}",identity::load(&dir)?.name()); Ok(())},
         Some("discover") if args.len()>=2=>client::discover(&identity::load(&dir)?,&dir,args[1].clone(),args.get(2).and_then(|v|v.parse().ok()).unwrap_or(30)).await,
         Some("watch") if args.len()>=2=>client::watch(&identity::load(&dir)?,&dir,args[1].clone(),args.get(2).and_then(|v|v.parse().ok()).unwrap_or(0)).await,
+        Some("pending-count")=>client::pending_count(&dir),
         Some("pending")=>client::pending(&dir,args.get(1).and_then(|v|v.parse().ok()).unwrap_or(25)),
         Some("ack") if args.len()>=2=>client::acknowledge(&dir,&args[1..]),
-        _=>{eprintln!("orange-bot link-key | import <sealed envelope> <expected AirName> | status | discover <exact group name> [seconds] | watch <room-id> [initial backfill] | pending [limit] | ack <message-id>..."); Ok(())}
+        _=>{eprintln!("orange-bot link-key | import <sealed envelope> <expected AirName> | status | discover <exact group name> [seconds] | watch <room-id> [initial backfill] | pending-count | pending [limit] | ack <message-id>..."); Ok(())}
     }
 }
