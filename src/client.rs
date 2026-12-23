@@ -3,30 +3,34 @@ use air_server::Client;
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, fs, io,
     os::unix::fs::{DirBuilderExt,PermissionsExt}, path::{Path, PathBuf}, sync::Arc, time::Duration};
-use tokio::{sync::mpsc,task::JoinSet};
+use tokio::{sync::mpsc,task::{AbortHandle,JoinSet}};
 use crate::{identity::{self, Result}, wire::{ChatRoom, MessageContent}};
 
 pub fn id_string(id: Id) -> String {hex::encode(id.as_ref())}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Route {Catalog(RequestType), Room(Id)}
-enum Event {Response(Route, Response), Closed}
+enum Event {Response(Route, u64, Response), Closed(Route, u64)}
 
-async fn start_request(tasks: &mut JoinSet<()>, client: &Arc<Client>, tx: &mpsc::Sender<Event>, route: Route, request: Request) {
+async fn start_request(tasks: &mut JoinSet<()>, active: &mut HashMap<Route,(u64,AbortHandle)>, generation: &mut u64, client: &Arc<Client>, tx: &mpsc::Sender<Event>, route: Route, request: Request) {
     let client = client.clone();
     let tx = tx.clone();
     while tasks.try_join_next().is_some() {}
-    tasks.spawn(async move {
+    if let Some((_, prior))=active.remove(&route) {prior.abort();}
+    *generation=generation.wrapping_add(1);
+    let epoch=*generation;
+    let task=tasks.spawn(async move {
         let responses = client.send(request).await;
         loop {
             match responses.recv().await {
                 Ok(response) => {
                     let persistent = matches!(&response, Response::Read(_, None));
-                    if tx.send(Event::Response(route,response)).await.is_err() || !persistent {return;}
+                    if tx.send(Event::Response(route,epoch,response)).await.is_err() || !persistent {return;}
                 }
-                Err(_) => {let _ = tx.send(Event::Closed).await; return;}
+                Err(_) => {let _ = tx.send(Event::Closed(route,epoch)).await; return;}
             }
         }
     });
+    active.insert(route,(epoch,task));
 }
 #[derive(Clone, Debug)]
 pub enum Mode {Discover {group: String}, Watch {root: String, initial_backfill: usize}}
@@ -106,6 +110,8 @@ async fn session(secret: &Secret, dir: &Path, mode: &Mode) -> Result<()> {
     eprintln!("AIR transport connected.");
     let (tx,mut rx)=mpsc::channel(128);
     let mut tasks=JoinSet::new();
+    let mut active=HashMap::new();
+    let mut generation=0u64;
     let mut catalog_ready=false;
     let mut rooms:HashMap<Id,Instance<ChatRoom>>=HashMap::new();
     let mut displayed=HashSet::new();
@@ -113,11 +119,14 @@ async fn session(secret: &Secret, dir: &Path, mode: &Mode) -> Result<()> {
         Mode::Watch {root,initial_backfill}=>Some(Delivery::new(dir,root.clone(),*initial_backfill)?),
         Mode::Discover {..}=>None,
     };
-    for (kind,req) in air.start() {start_request(&mut tasks,&client,&tx,Route::Catalog(kind),req).await;}
+    for (kind,req) in air.start() {start_request(&mut tasks,&mut active,&mut generation,&client,&tx,Route::Catalog(kind),req).await;}
     loop {
         match rx.recv().await.ok_or("AIR response channel closed")? {
-            Event::Closed=>return Err("AIR transport closed; reconnect".into()),
-            Event::Response(Route::Catalog(kind),response)=>{
+            Event::Closed(route,epoch)=>{
+                if active.get(&route).is_some_and(|(current,_)|*current==epoch) {return Err("AIR transport closed; reconnect".into());}
+            }
+            Event::Response(Route::Catalog(kind),epoch,response)=>{
+                if !active.get(&Route::Catalog(kind)).is_some_and(|(current,_)|*current==epoch) {continue;}
                 if matches!(&response,Response::InvalidSignature) {return Err("AIR rejected catalog request".into());}
                 if !catalog_ready && matches!(kind,RequestType::Storage)
                     && matches!(&response,Response::Read(_,None)) {
@@ -134,12 +143,13 @@ async fn session(secret: &Secret, dir: &Path, mode: &Mode) -> Result<()> {
                             .map_err(|_|"chat instance initialization failed")?;
                         let req=instance.start();
                         rooms.insert(id,instance);
-                        start_request(&mut tasks,&client,&tx,Route::Room(id),req).await;
+                        start_request(&mut tasks,&mut active,&mut generation,&client,&tx,Route::Room(id),req).await;
                     }
                 }
-                for (kind,req) in air.requests() {start_request(&mut tasks,&client,&tx,Route::Catalog(kind),req).await;}
+                for (kind,req) in air.requests() {start_request(&mut tasks,&mut active,&mut generation,&client,&tx,Route::Catalog(kind),req).await;}
             }
-            Event::Response(Route::Room(id),response)=>{
+            Event::Response(Route::Room(id),epoch,response)=>{
+                if !active.get(&Route::Room(id)).is_some_and(|(current,_)|*current==epoch) {continue;}
                 if matches!(&response,Response::InvalidSignature) {return Err("AIR rejected room request".into());}
                 let instance=rooms.get_mut(&id).ok_or("unknown room route")?;
                 let result=instance.response(&mut resolver,response).await;
@@ -155,7 +165,7 @@ async fn session(secret: &Secret, dir: &Path, mode: &Mode) -> Result<()> {
                     }
                     if let Some(delivery)=delivery.as_mut() {delivery.settle(me,&root,room)?;}
                 }
-                if let Some(req)=instance.request() {start_request(&mut tasks,&client,&tx,Route::Room(id),req).await;}
+                if let Some(req)=instance.request() {start_request(&mut tasks,&mut active,&mut generation,&client,&tx,Route::Room(id),req).await;}
             }
         }
     }
