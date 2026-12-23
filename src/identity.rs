@@ -71,3 +71,26 @@ pub fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     fs::rename(tmp,path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn identity_envelope_rejects_wrong_airname_and_persists_correct_one() {
+        let dir=env::temp_dir().join(format!("orange-bot-identity-test-{}",hex::encode(air::Id::random().as_ref())));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let key=SecretKey::new();
+        create_private(&dir.join("link.secret"),&serde_json::to_vec(&key).unwrap()).unwrap();
+        let identity=Secret::new();
+        let sealed=dir.join("identity.encrypted");
+        create_private(&sealed,&key.public_key().encrypt(serde_json::to_vec(&identity).unwrap())).unwrap();
+        assert!(import_identity(&dir,&sealed,Secret::new().name()).is_err());
+        assert!(!dir.join("identity.secret").exists());
+        assert!(dir.join("link.secret").exists());
+        import_identity(&dir,&sealed,identity.name()).unwrap();
+        assert_eq!(load(&dir).unwrap().name(),identity.name());
+        assert!(!dir.join("link.secret").exists());
+        assert_eq!(fs::metadata(dir.join("identity.secret")).unwrap().permissions().mode() & 0o777,0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

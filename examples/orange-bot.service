@@ -1,0 +1,16 @@
+[Unit]
+Description=Orange bot read-only group listener
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/orange-bot/room.env
+# room.env contains only ORANGE_BOT_ROOM_ID=<approved group root id>
+ExecStart=/usr/bin/flock -n %h/.local/state/orange-bot/watch.lock %h/Documents/orange-bot/target/release/orange-bot watch ${ORANGE_BOT_ROOM_ID}
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

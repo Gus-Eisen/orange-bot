@@ -36,8 +36,11 @@ struct Cursor {room: String, initialized: bool, seen: HashSet<String>}
 struct Notice {room: String, id: String, author: String, timestamp_ns: u64, priority: bool, text: String}
 fn priority(text: &str) -> bool {
     let t=text.to_lowercase();
-    ["@bot","@dot","gus' dot","bug","crash","blocker","urgent","decision","please review","help needed"]
+    ["@bot","@dot","bug","crash","blocker","urgent","decision","please review","help needed"]
         .iter().any(|pattern|t.contains(pattern))
+        || std::env::var("ORANGE_BOT_MENTIONS").ok().is_some_and(|mentions|
+            mentions.split(',').map(str::trim).filter(|m|!m.is_empty())
+                .any(|m|t.contains(&m.to_lowercase())))
 }
 fn queue_dir(dir: &Path) -> Result<PathBuf> {
     let q=dir.join("queue");
